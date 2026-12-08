@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 import requests
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import Message
 from dotenv import load_dotenv
@@ -23,10 +24,25 @@ VT_API_KEY = os.getenv("VT_API_KEY", "").strip()
 if not BOT_TOKEN:
     raise ValueError("Falta BOT_TOKEN en el archivo .env o variables de entorno.")
 
+
+def obtener_proxy() -> str | None:
+    proxy = (os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or "").strip()
+    if proxy:
+        return proxy
+    # En PythonAnywhere el servidor suele estar en /home/<usuario> o tener PYTHONANYWHERE_DOMAIN
+    if os.getenv("PYTHONANYWHERE_DOMAIN") or os.path.exists("/var/log/pythonanywhere.error.log"):
+        return "http://proxy.server:3128"
+    return None
+
+
+PROXY_URL = obtener_proxy()
+REQUESTS_PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+
 DB_PATH = "cache_seguridad.db"
 VT_HEADERS = {"x-apikey": VT_API_KEY} if VT_API_KEY else {}
 
-bot = Bot(token=BOT_TOKEN)
+session = AiohttpSession(proxy=PROXY_URL) if PROXY_URL else AiohttpSession()
+bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher()
 
 
@@ -97,7 +113,9 @@ def consultar_virustotal_hash(sha256_hash: str) -> str:
 
     url = f"https://www.virustotal.com/api/v3/files/{sha256_hash}"
     try:
-        resp = requests.get(url, headers=VT_HEADERS, timeout=20)
+        resp = requests.get(
+            url, headers=VT_HEADERS, proxies=REQUESTS_PROXIES, timeout=20
+        )
         if resp.status_code == 200:
             data = resp.json().get("data", {}).get("attributes", {})
             stats = data.get("last_analysis_stats", {})
@@ -131,7 +149,7 @@ def consultar_virustotal_hash(sha256_hash: str) -> str:
 
         return f"⚠️ No se pudo consultar VirusTotal (código {resp.status_code})."
     except requests.RequestException:
-        return "⚠️ Error de conexión al consultar VirusTotal."
+        return "⚠️ Error de conexión al consultar VirusTotal (posible restricción de red o proxy)."
 
 
 def consultar_virustotal_url(enlace: str) -> str:
@@ -150,7 +168,9 @@ def consultar_virustotal_url(enlace: str) -> str:
     vt_url_id = re.sub(r"=+$", "", base64.urlsafe_b64encode(enlace.encode()).decode())
     endpoint = f"https://www.virustotal.com/api/v3/urls/{vt_url_id}"
     try:
-        resp = requests.get(endpoint, headers=VT_HEADERS, timeout=20)
+        resp = requests.get(
+            endpoint, headers=VT_HEADERS, proxies=REQUESTS_PROXIES, timeout=20
+        )
         if resp.status_code == 200:
             stats = (
                 resp.json()
@@ -178,6 +198,7 @@ def consultar_virustotal_url(enlace: str) -> str:
                 "https://www.virustotal.com/api/v3/urls",
                 headers=VT_HEADERS,
                 data={"url": enlace},
+                proxies=REQUESTS_PROXIES,
                 timeout=20,
             )
             if scan_resp.status_code in (200, 201):
@@ -193,7 +214,7 @@ def consultar_virustotal_url(enlace: str) -> str:
 
         return f"⚠️ Error al revisar el enlace en VirusTotal (código {resp.status_code})."
     except requests.RequestException:
-        return "⚠️ Error de red al consultar VirusTotal."
+        return "⚠️ Error de red al consultar VirusTotal (posible restricción de red o proxy)."
 
 
 def leer_qr_desde_bytes(img_bytes: bytes) -> list[str]:
@@ -260,7 +281,8 @@ async def manejar_foto(message: Message):
         lineas.append(f"\n*QR #{idx}:* `{texto_qr}`")
         urls = extraer_urls(texto_qr)
         for u in urls:
-            lineas.append(consultar_virustotal_url(u))
+            res_vt = await asyncio.to_thread(consultar_virustotal_url, u)
+            lineas.append(res_vt)
         if not urls:
             lineas.append("• El contenido no es una URL web.")
 
@@ -286,7 +308,7 @@ async def manejar_documento(message: Message):
     if re.search(r"\.(pdf|doc|docx|xls|xlsx|jpg|png)\.(apk|exe|bat|scr|msi)$", nombre, re.I):
         alerta_doble_ext = "🚨 *Doble extensión detectada:* posible instalador/ejecutable disfrazado.\n"
 
-    reporte = consultar_virustotal_hash(sha256_hash)
+    reporte = await asyncio.to_thread(consultar_virustotal_hash, sha256_hash)
     await aviso.edit_text(
         f"📁 *Archivo:* `{nombre}` ({doc.file_size or 0} bytes)\n"
         f"{alerta_doble_ext}\n{reporte}",
@@ -306,13 +328,15 @@ async def manejar_texto(message: Message):
         return
 
     aviso = await message.answer(f"🔗 Analizando {len(urls)} enlace(s)...")
-    resultados = [consultar_virustotal_url(u) for u in urls[:3]]
+    resultados = await asyncio.gather(
+        *(asyncio.to_thread(consultar_virustotal_url, u) for u in urls[:3])
+    )
     await aviso.edit_text("\n\n".join(resultados), parse_mode="Markdown")
 
 
 async def main():
     init_db()
-    print("Bot en ejecución...")
+    print(f"Bot en ejecución... (Proxy: {PROXY_URL or 'ninguno'})")
     await dp.start_polling(bot)
 
 
